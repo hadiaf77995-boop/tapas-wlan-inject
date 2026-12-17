@@ -1,0 +1,102 @@
+name: Build MT7612U modules (tapas 5.15.220)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves python3 \
+            curl git tar xz-utils kmod binutils
+
+      - name: Setup SWAP 24GB
+        uses: pierotofy/set-swap-space@fc79b3f67fa8a838184ce84a674ca12238d2c761
+        with:
+          swap-size-gb: 24
+
+      - name: Verify SWAP
+        run: |
+          free -h
+          swapon --show
+          swap_bytes="$(swapon --noheadings --show=SIZE --bytes | awk '{ total += $1 } END { print total + 0 }')"
+          test "$swap_bytes" -ge "$((24 * 1024 * 1024 * 1024))"
+
+      - name: Tune Swap
+        run: |
+          echo "vm.swappiness=80" | sudo tee -a /etc/sysctl.conf
+          sudo sysctl -p
+
+      - name: Download clang-r614150 (matching kernel)
+        run: |
+          mkdir -p clang
+          curl -fsSL "https://github.com/yougotme101/clang/releases/download/v1.0.2/clang-r614150.tar.gz" -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C clang
+          clang/bin/clang --version
+
+      - name: Clone kernel source (kaze @ 4b452f39ff49)
+        run: |
+          git init kernel
+          git -C kernel remote add origin https://github.com/yougotme101/kernel_msm-5.15.git
+          git -C kernel fetch --depth=1 origin 4b452f39ff49f7a3c8801bb7afbaa8c7ad458955
+          git -C kernel checkout --detach FETCH_HEAD
+          git -C kernel log -1 --oneline
+          test -f kernel/arch/arm64/configs/kaze_defconfig
+
+      - name: Configure kernel with MT76 as modules
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang kaze_defconfig
+          ./scripts/config --enable CONFIG_MODULES
+          ./scripts/config --enable CONFIG_MODVERSIONS
+          ./scripts/config --set-str CONFIG_LOCALVERSION "-g4b452f39ff49"
+          ./scripts/config --disable CONFIG_LOCALVERSION_AUTO
+          ./scripts/config --module CONFIG_CFG80211
+          ./scripts/config --enable CONFIG_CFG80211_WEXT
+          ./scripts/config --module CONFIG_MAC80211
+          ./scripts/config --enable CONFIG_MAC80211_MESH
+          ./scripts/config --module CONFIG_MT76_CORE
+          ./scripts/config --module CONFIG_MT76_USB
+          ./scripts/config --module CONFIG_MT76x02_LIB
+          ./scripts/config --module CONFIG_MT76x02_USB
+          ./scripts/config --module CONFIG_MT76x2_COMMON
+          ./scripts/config --module CONFIG_MT76x2U
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang olddefconfig
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang modules_prepare
+          grep -E "CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_MT76.*=|CONFIG_MODVERSIONS=|CONFIG_LOCALVERSION" .config
+
+      - name: Build kernel modules
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j2 modules
+          head -n 5 Module.symvers
+
+      - name: Collect and verify
+        run: |
+          cd kernel
+          mkdir -p ../out
+          find net/wireless net/mac80211 drivers/net/wireless/mediatek/mt76 \
+            -name '*.ko' -exec cp -v {} ../out/ \;
+          test -f ../out/mt76x2u.ko
+          ls -lh ../out/
+          for f in ../out/*.ko; do
+            echo "=== $f ==="
+            modinfo "$f" | grep -E 'vermagic|depends|name'
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mt7612u-modules
+          path: out/*.ko
